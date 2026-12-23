@@ -1,3 +1,6 @@
+{{- if and .Values.generator.restClientCaSecret (not .Values.generator.restTlsSecret) -}}
+{{- fail "generator.restClientCaSecret requires generator.restTlsSecret to enable the HTTPS listener" -}}
+{{- end -}}
 {{- $name := include "simulator.generatorName" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -26,6 +29,27 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+      {{- if or .Values.generator.restTlsSecret .Values.generator.webhookCaSecret }}
+      volumes:
+      {{- with .Values.generator.webhookCaSecret }}
+        - name: webhook-ca
+          secret:
+            secretName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.generator.restTlsSecret }}
+        {{- with $.Values.generator.restClientCaSecret }}
+        - name: rest-client-ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        - name: rest-tls
+          secret:
+            secretName: {{ . | quote }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: generator
           image: "{{ .Values.generator.image.repository }}:{{ .Values.generator.image.tag }}"
@@ -33,7 +57,45 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.generator.service.port }}
+            {{- if .Values.generator.restTlsSecret }}
+            - name: mtls
+              containerPort: 4443
+            {{- end }}
+          {{- if or .Values.generator.restTlsSecret .Values.generator.webhookCaSecret }}
+          volumeMounts:
+            {{- if .Values.generator.webhookCaSecret }}
+            - name: webhook-ca
+              readOnly: true
+              mountPath: /etc/webhook-ca
+            {{- end }}
+            {{- if .Values.generator.restTlsSecret }}
+            {{- if .Values.generator.restClientCaSecret }}
+            - name: rest-client-ca
+              readOnly: true
+              mountPath: /etc/rest-client-ca
+            {{- end }}
+            - name: rest-tls
+              readOnly: true
+              mountPath: /etc/rest-tls
+            {{- end }}
+          {{- end }}
           env:
+            {{- if .Values.generator.webhookCaSecret }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/webhook-ca/ca.crt
+            {{- end }}
+            - name: WEBHOOK_ALLOWED_ORIGINS
+              value: {{ join "," .Values.generator.webhookAllowedOrigins | quote }}
+            {{- if .Values.generator.restTlsSecret }}
+            - name: REST_TLS_CERT
+              value: /etc/rest-tls/tls.crt
+            - name: REST_TLS_KEY
+              value: /etc/rest-tls/tls.key
+            {{- if .Values.generator.restClientCaSecret }}
+            - name: REST_TLS_CA
+              value: /etc/rest-client-ca/ca.crt
+            {{- end }}
+            {{- end }}
             - name: PORT
               value: {{ .Values.generator.service.port | quote }}
             - name: TZ
@@ -103,3 +165,9 @@ spec:
     - name: http
       port: {{ .Values.generator.service.port }}
       targetPort: http
+
+    {{- if .Values.generator.restTlsSecret }}
+    - name: mtls
+      port: 4443
+      targetPort: mtls
+    {{- end }}
