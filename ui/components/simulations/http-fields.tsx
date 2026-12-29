@@ -6,6 +6,9 @@ import type { RestTransport, WebhookTransport } from "@/lib/types";
 
 type Http = RestTransport | WebhookTransport;
 
+/** The service sends this in place of a stored secret, and keeps the stored one when it comes back. */
+const MASK = "********";
+
 export function HttpFields({
   value: t,
   change,
@@ -18,6 +21,12 @@ export function HttpFields({
   const rest = t.kind === "rest";
   const auth = t.auth ?? (rest ? "none" : "bearer");
   const patch = (values: Record<string, unknown>) => change({ ...t, ...values });
+  const [stored, setStored] = useState(t.secret === MASK);
+  /** The service keeps a stored secret only for the same address, method, header and user. */
+  const patchTarget = (values: Record<string, unknown>) => {
+    setStored(false);
+    patch({ secret: t.secret === MASK ? undefined : t.secret, ...values });
+  };
   function input(key: string, label: string, placeholder = "", type = "text", hint?: string) {
     const value = Reflect.get(t, key);
     return (
@@ -27,7 +36,7 @@ export function HttpFields({
           value={value ?? ""}
           placeholder={placeholder}
           onChange={(e) =>
-            patch({
+            (key === "header" || key === "username" ? patchTarget : patch)({
               [key]: e.target.value === "" ? undefined : type === "number" ? Number(e.target.value) : e.target.value,
             })
           }
@@ -107,7 +116,7 @@ export function HttpFields({
             type="url"
             value={t.url}
             placeholder="https://api.example.org/v1/webhooks/…"
-            onChange={(e) => patch({ url: e.target.value, secret: t.secret === "********" ? undefined : t.secret })}
+            onChange={(e) => patchTarget({ url: e.target.value })}
           />
         </Field>
       )}
@@ -115,7 +124,7 @@ export function HttpFields({
         <Select
           value={auth}
           onChange={(e) =>
-            patch({
+            patchTarget({
               auth: e.target.value,
               secret: undefined,
               header: undefined,
@@ -145,21 +154,30 @@ export function HttpFields({
       {auth === "query" && input("header", "Query-Parameter", "api_key")}
       {auth !== "none" && auth !== "mtls" && (
         <div className="grid gap-2">
-          {input(
-            "secret",
-            auth === "basic" ? "Passwort" : auth === "oauth2" ? "Client Secret" : "Token",
-            "",
-            "password",
-            rest
-              ? "Vor dem Speichern kopieren. Danach wird der Wert maskiert."
-              : "Token aus dem Portal. Gespeicherte Werte sind maskiert.",
-          )}
+          <Field
+            label={auth === "basic" ? "Passwort" : auth === "oauth2" ? "Client Secret" : "Token"}
+            hint={
+              stored
+                ? "Leer lassen, um den gespeicherten Wert zu behalten."
+                : rest
+                  ? "Vor dem Speichern kopieren. Danach wird der Wert nicht mehr angezeigt."
+                  : "Token aus dem Portal. Nach dem Speichern wird er nicht mehr angezeigt."
+            }
+          >
+            <Input
+              type="password"
+              autoComplete="new-password"
+              value={t.secret === MASK ? "" : (t.secret ?? "")}
+              placeholder={stored ? "Gespeichert" : ""}
+              onChange={(e) => patch({ secret: e.target.value || (stored ? MASK : undefined) })}
+            />
+          </Field>
           {rest && (
             <div className="flex gap-2">
               <Button type="button" variant="outline" onClick={() => patch({ secret: crypto.randomUUID() })}>
                 Generieren
               </Button>
-              {t.secret && t.secret !== "********" && (
+              {t.secret && t.secret !== MASK && (
                 <Button type="button" variant="outline" onClick={() => void navigator.clipboard.writeText(t.secret!)}>
                   Kopieren
                 </Button>
