@@ -1,3 +1,5 @@
+import { HttpConfigError } from "./http-config.js";
+import { Delivery, checkDestination, deliver } from "./webhook.js";
 import { resolveSqlDsn } from "./config.js";
 import { errorText } from "./connect-error.js";
 import { compileScenario, renderBatch, sequenceFields } from "./generators.js";
@@ -19,7 +21,8 @@ export interface SimulationStatus {
   /** What the simulation belongs to on the platform; null when registered by hand. */
   origin: Origin | null;
   enabled: boolean;
-  transport: "mqtt" | "sql" | "rest";
+  transport: SimulationInput["transport"]["kind"];
+  delivery?: Delivery;
   /** MQTT only. */
   topic: string | null;
   /** Broker URL, the table for SQL, the data path for REST. */
@@ -43,6 +46,8 @@ export interface SimulationStatus {
 }
 
 interface Simulation {
+  delivery?: Delivery;
+  sending?: AbortController;
   id: string;
   input: SimulationInput;
   createdAt: Date;
@@ -116,7 +121,6 @@ export class Registry {
     console.log(`[demo-generator] resumed ${stored.length} stored simulation(s), starting ${on}`);
   }
 
-
   /**
    * Create or replace. The new version starts before the old one stops, so a
    * failed edit keeps the old one running.
@@ -124,6 +128,23 @@ export class Registry {
   put(id: string, input: SimulationInput): Promise<SimulationStatus> {
     return this.queue(id, async () => {
       const existing = this.simulations.get(id);
+      const t = input.transport;
+      if (t.kind === "webhook") checkDestination(t);
+      if ((t.kind === "webhook" || t.kind === "rest") && t.secret === "********") {
+        const old = existing?.input.transport;
+        if (
+          !old ||
+          (old.kind !== "webhook" && old.kind !== "rest") ||
+          old.kind !== t.kind ||
+          !old.secret ||
+          t.auth !== old.auth ||
+          t.header !== old.header ||
+          (t.kind === "webhook" && old.kind === "webhook" && t.url !== old.url) ||
+          (t.kind === "rest" && old.kind === "rest" && t.username !== old.username)
+        )
+          throw new HttpConfigError("Zugangsdaten erneut eingeben.");
+        input = { ...input, transport: { ...t, secret: old.secret } };
+      }
       if (!existing && this.simulations.size >= MAX_SIMULATIONS) {
         throw new SimulationLimitError(`Refusing more than ${MAX_SIMULATIONS} simulations.`);
       }
@@ -135,7 +156,7 @@ export class Registry {
       if (!existing) this.simulations.set(id, simulation);
 
       try {
-        if (input.enabled) await this.start(simulation);
+        if (input.enabled && t.kind !== "webhook") await this.start(simulation);
         // Stored once it runs, so a version that cannot start is never kept.
         await this.store.save({ id, input, createdAt: simulation.createdAt });
       } catch (error) {
@@ -147,6 +168,8 @@ export class Registry {
 
       this.simulations.set(id, simulation);
       if (existing) await this.teardown(existing);
+      // Sending cannot be rolled back. Arm the timer only after persistence.
+      if (input.enabled && t.kind === "webhook") await this.start(simulation);
       return toStatus(simulation);
     });
   }
@@ -162,7 +185,12 @@ export class Registry {
   }
 
   list(): SimulationStatus[] {
-    return [...this.simulations.values()].map(toStatus);
+    return [...this.simulations.values()].map((simulation) => {
+      const status = toStatus(simulation);
+      // Large batches belong on the detail page only.
+      if (status.delivery) status.delivery = { ...status.delivery, payload: null };
+      return status;
+    });
   }
 
   records(id: string): readonly Record<string, unknown>[] | null {
@@ -205,8 +233,9 @@ export class Registry {
       }
 
       try {
-        await this.start(simulation);
+        if (input.transport.kind !== "webhook") await this.start(simulation);
         await this.store.save({ id, input, createdAt: simulation.createdAt });
+        if (input.transport.kind === "webhook") await this.start(simulation);
       } catch (error) {
         await this.teardown(simulation);
         simulation.lastError = errorText(error);
@@ -274,7 +303,9 @@ export class Registry {
         ? await this.startSql(simulation)
         : kind === "rest"
           ? await this.startRest(simulation)
-          : await this.startMqtt(simulation);
+          : kind === "webhook"
+            ? { tick: () => this.sendWebhook(simulation), fireImmediately: false, repeats: true }
+            : await this.startMqtt(simulation);
 
     simulation.lastError = null;
     if (!repeats) return;
@@ -291,6 +322,34 @@ export class Registry {
     // SQL has already seeded; an immediate tick would write `seedRows + 1`.
     if (fireImmediately) void guarded();
     simulation.timer = setInterval(guarded, simulation.input.scenario.intervalSeconds * 1000);
+  }
+
+  async testWebhook(id: string) {
+    while (this.pending.has(id)) await this.pending.get(id);
+    const simulation = this.simulations.get(id);
+    if (simulation?.input.transport.kind !== "webhook") return null;
+    if (simulation.sending) throw new Error("Versand läuft bereits.");
+    await this.sendWebhook(simulation, true);
+    return toStatus(simulation);
+  }
+
+  private async sendWebhook(simulation: Simulation, test = false) {
+    const t = simulation.input.transport;
+    if (t.kind !== "webhook" || simulation.sending) return;
+    const controller = (simulation.sending = new AbortController());
+    const stats = (simulation.delivery ??= new Delivery());
+    try {
+      const now = this.now();
+      const rows = renderBatch(simulation.render, null, t.batchSize ?? 1, now);
+      const ok = await deliver(test ? { ...t, retries: 0 } : t, rows, stats, controller.signal);
+      if (controller.signal.aborted) return;
+      if (ok) this.recordSuccess(simulation, rows.length, rows.at(-1)!);
+      else simulation.lastError = stats.error;
+    } catch (error) {
+      this.recordFailure(simulation, error);
+    } finally {
+      simulation.sending = undefined;
+    }
   }
 
   private async startMqtt(simulation: Simulation): Promise<StartedTransport> {
@@ -412,11 +471,7 @@ export class Registry {
     return { tick, fireImmediately: false, repeats: !fill };
   }
 
-  private recordSuccess(
-    simulation: Simulation,
-    written: number,
-    payload: Record<string, unknown> | null,
-  ): void {
+  private recordSuccess(simulation: Simulation, written: number, payload: Record<string, unknown> | null): void {
     simulation.publishedCount += written;
     simulation.lastPublishedAt = this.now();
     simulation.lastPayload = payload;
@@ -428,6 +483,7 @@ export class Registry {
   }
 
   private async teardown(simulation: Simulation): Promise<void> {
+    simulation.sending?.abort();
     if (simulation.timer) clearInterval(simulation.timer);
     simulation.timer = null;
     if (simulation.retry) clearTimeout(simulation.retry);
@@ -439,19 +495,21 @@ export class Registry {
   }
 }
 
-
 export function renderSample(
   render: (now: Date) => Record<string, unknown>,
   count: number,
   intervalSeconds: number,
   from: Date,
 ): Record<string, unknown>[] {
-  return Array.from({ length: count }, (_, i) =>
-    render(new Date(from.getTime() + i * intervalSeconds * 1000)),
-  );
+  return Array.from({ length: count }, (_, i) => render(new Date(from.getTime() + i * intervalSeconds * 1000)));
 }
 
-function newSimulation(id: string, input: SimulationInput, createdAt: Date, rows: MemoryRows | null = null): Simulation {
+function newSimulation(
+  id: string,
+  input: SimulationInput,
+  createdAt: Date,
+  rows: MemoryRows | null = null,
+): Simulation {
   return {
     id,
     input,
@@ -480,9 +538,14 @@ function toStatus(simulation: Simulation): SimulationStatus {
     origin: simulation.input.origin ?? null,
     enabled: simulation.input.enabled,
     transport: transport.kind,
+    ...(simulation.delivery && { delivery: simulation.delivery }),
     topic: transport.kind === "mqtt" ? transport.topic : null,
     target:
-      transport.kind === "mqtt" ? transport.url : transport.kind === "sql" ? transport.table : dataPathFor(simulation.id),
+      transport.kind === "mqtt" || transport.kind === "webhook"
+        ? transport.url
+        : transport.kind === "sql"
+          ? transport.table
+          : dataPathFor(simulation.id),
     intervalSeconds: simulation.input.scenario.intervalSeconds,
     cadence: simulation.input.scenario.cadence,
     writeMode: simulation.input.scenario.writeMode,
